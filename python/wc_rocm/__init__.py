@@ -500,6 +500,7 @@ class WindowsCapture:
         except Exception:
             luid = None
 
+        self._minimum_update_interval_ms = max(0, int(minimum_update_interval or 0))
         self._luid = luid
         self._inner = self._make_inner(use_gpu_fence)
         self.frame_handler  = None
@@ -511,7 +512,7 @@ class WindowsCapture:
         self._control       = InternalCaptureControl(self)
         self._last_id       = 0
         self._stream        = None
-        self._minimum_update_interval_s = max(0.0, float(minimum_update_interval or 0) / 1000.0)
+        self._minimum_update_interval_s = self._minimum_update_interval_ms / 1000.0
         self._semaphore     = None
 
     @property
@@ -551,6 +552,7 @@ class WindowsCapture:
             luid=self._luid, monitor_index=self._monitor_index,
             window_hwnd=self._window_hwnd, window_title=self._window_name,
             use_gpu_fence=use_gpu_fence,
+            minimum_update_interval_ms=self._minimum_update_interval_ms,
             cursor_capture=self._cursor_capture,
             excluded_window_handles=(
                 list(self._excluded_window_handles)
