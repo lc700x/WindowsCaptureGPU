@@ -73,6 +73,20 @@ capture = WindowsCapture(
 
 When buffer reuse is enabled, tensors may be overwritten after several frames (ring-buffer behavior), so clone tensors in your callback if you need to keep them long-term.
 
+## Desktop2Stereo capture extensions
+
+This branch carries the capture extensions validated by Desktop2Stereo:
+
+- optional source cursor capture (`cursor_capture`)
+- WGC session-level window exclusion with configuration iteration tracking
+- CUDA/D3D11 adapter LUID selection and shared-texture caching
+- bounded GPU-resident output pools (`output_buffer_count`)
+- optional transfer pacing without changing latest-frame queue semantics
+- global `SetWindowDisplayAffinity` fallback when session exclusion is unavailable
+
+The vendored `windows_capture_exclusion` crate supplies the WGC exclusion and
+configuration-iteration interfaces used by the GPU wrappers.
+
 ## Credits
 
 This was written by **gemini-cli** and **Claude Code**. Originally written by NiiightmareXD [windows-capture-python](https://github.com/NiiightmareXD/windows-capture/tree/main/windows-capture-python) and forked from Nagadomi [wc_cuda](https://github.com/nagadomi/wc_cuda), then further optimized by **Claude Code**.

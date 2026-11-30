@@ -122,10 +122,11 @@ def get_luid(device_id=0):
 
 
 class Frame:
-    def __init__(self, tensor: torch.Tensor, width: int, height: int):
+    def __init__(self, tensor: torch.Tensor, width: int, height: int, configuration_iteration: int = 0):
         self.frame_buffer = tensor  # This is the PyTorch CUDA Tensor
         self.width = width
         self.height = height
+        self.configuration_iteration = int(configuration_iteration)
 
 
 class InternalCaptureControl:
@@ -217,6 +218,7 @@ class WindowsCapture:
         device_id: int = 0,  # Custom addition for CUDA
         reuse_output_buffer: bool = False,
         output_buffer_count: int = 3,
+        excluded_window_handles: Optional[list[int]] = None,
     ):
         # Resolve LUID if possible, else fallback to default
         try:
@@ -226,12 +228,23 @@ class WindowsCapture:
             luid = None
 
         self.device_id = device_id
+        self._native_window_exclusion_available = callable(getattr(_NativeWcCapture, 'set_excluded_windows', None))
+        self._excluded_window_handles = tuple(sorted({int(hwnd) for hwnd in (excluded_window_handles or ())}))
+        if any(hwnd <= 0 for hwnd in self._excluded_window_handles):
+            raise ValueError('Window handles must be positive')
+        self._window_exclusion_requested = excluded_window_handles is not None
+        self._required_configuration_iteration = 0
         self._inner = _NativeWcCapture(
-            luid=luid, monitor_index=monitor_index, window_hwnd=window_hwnd, window_title=window_name
+            luid=luid, monitor_index=monitor_index, window_hwnd=window_hwnd, window_title=window_name,
+            cursor_capture=bool(cursor_capture),
+            excluded_window_handles=(
+                list(self._excluded_window_handles) if self._window_exclusion_requested and self._native_window_exclusion_available else None
+            ),
         )
         self.frame_handler = None
         self.closed_handler = None
         self._bridge = None
+        self._bridges = {}
         self._reuse_output_buffer = bool(reuse_output_buffer)
         self._output_buffer_count = max(2, int(output_buffer_count))
         self._running = False
@@ -239,6 +252,39 @@ class WindowsCapture:
         self._control = InternalCaptureControl(self)
         self._last_id = 0
         self._stream = None
+        self._minimum_update_interval_s = max(0.0, float(minimum_update_interval or 0) / 1000.0)
+
+    @property
+    def window_exclusion_available(self) -> bool:
+        return self._native_window_exclusion_available
+
+    @property
+    def window_exclusion_configuration_iteration(self) -> int:
+        native_iteration = int(getattr(self._inner, 'required_configuration_iteration', 0) or 0)
+        if native_iteration > self._required_configuration_iteration:
+            self._required_configuration_iteration = native_iteration
+        return self._required_configuration_iteration
+
+    def set_excluded_windows(self, window_handles) -> int:
+        if not self._native_window_exclusion_available:
+            raise RuntimeError('Native WGC window exclusion is unavailable')
+        handles = tuple(sorted({int(hwnd) for hwnd in window_handles}))
+        if any(hwnd <= 0 for hwnd in handles):
+            raise ValueError('Window handles must be positive')
+        iteration = int(self._inner.set_excluded_windows(list(handles)))
+        self._excluded_window_handles = handles
+        self._window_exclusion_requested = True
+        self._required_configuration_iteration = iteration
+        return iteration
+
+    def _d2s_apply_global_window_exclusion(self):
+        if not self._window_exclusion_requested:
+            return
+        failed = [hwnd for hwnd in self._excluded_window_handles
+                  if not _d2s_set_window_capture_affinity(hwnd, 0x11)]
+        print('[wc-cuda] Falling back to global capture exclusion; remote SBS will be hidden', flush=True)
+        if failed:
+            print(f'[wc-cuda] Could not exclude HWNDs {failed} from capture', flush=True)
 
     def event(self, handler):
         if handler.__name__ == "on_frame_arrived":
@@ -255,7 +301,13 @@ class WindowsCapture:
         # Initialize a dedicated stream for this capture session
         self._stream = torch.cuda.Stream(device=self.device_id)
 
-        self._inner.start()
+        if self._window_exclusion_requested and not self._native_window_exclusion_available:
+            self._d2s_apply_global_window_exclusion()
+        try:
+            self._inner.start()
+        except Exception:
+            self._d2s_apply_global_window_exclusion()
+            raise
         self._running = True
         self._last_id = 0
 
@@ -264,11 +316,22 @@ class WindowsCapture:
         while not self._inner.is_alive() and time.time() - start_wait < 1.0:
             err = self._inner.get_last_error()
             if err:
+                self._d2s_apply_global_window_exclusion()
                 raise RuntimeError(err)
             time.sleep(0.01)
 
         try:
+            next_transfer_time = 0.0
             while self._running:
+                # Pace before interop, then fetch the newest native frame.
+                # Software pacing after the callback is too late to save GPU work.
+                if self._minimum_update_interval_s > 0.0:
+                    delay = next_transfer_time - time.perf_counter()
+                    if delay > 0.0:
+                        time.sleep(delay)
+                    if not self._running:
+                        break
+                    next_transfer_time = time.perf_counter() + self._minimum_update_interval_s
                 # Use a small timeout to keep Python responsive (Ctrl+C)
                 res = self._inner.get_frame(self._last_id, timeout=0.1)
                 if res:
@@ -277,8 +340,24 @@ class WindowsCapture:
 
                     w, h = gpu_frame.width, gpu_frame.height
                     ow, oh = gpu_frame.original_width, gpu_frame.original_height
-                    if self._bridge is None or self._bridge.width != w or self._bridge.height != h:
-                        self._bridge = _DX11ToPyTorchBridge(
+                    native_value = getattr(self._inner, 'required_configuration_iteration', 0)
+                    native_iteration = int(native_value() if callable(native_value) else native_value) or 0
+                    if native_iteration > self._required_configuration_iteration:
+                        self._required_configuration_iteration = native_iteration
+                    if int(getattr(gpu_frame, 'configuration_iteration', 0)) < self._required_configuration_iteration:
+                        continue
+                    native_iteration = int(getattr(self._inner, 'required_configuration_iteration', 0) or 0)
+                    if native_iteration > self._required_configuration_iteration:
+                        self._required_configuration_iteration = native_iteration
+                    if int(getattr(gpu_frame, 'configuration_iteration', 0)) < self._required_configuration_iteration:
+                        continue
+                    if int(getattr(gpu_frame, 'configuration_iteration', 0)) < self._required_configuration_iteration:
+                        continue
+                    texture_ptr = int(gpu_frame.texture_ptr)
+                    bridge_key = (w, h, texture_ptr)
+                    bridge = self._bridges.get(bridge_key)
+                    if bridge is None:
+                        bridge = _DX11ToPyTorchBridge(
                             gpu_frame.texture_ptr,
                             w,
                             h,
@@ -286,6 +365,8 @@ class WindowsCapture:
                             reuse_output_buffer=self._reuse_output_buffer,
                             output_buffer_count=self._output_buffer_count,
                         )
+                        self._bridges[bridge_key] = bridge
+                    self._bridge = bridge
 
                     # Queue the copy on the dedicated stream.
                     current_stream = torch.cuda.current_stream(device=self.device_id)
@@ -293,20 +374,24 @@ class WindowsCapture:
                         # Don't overwrite a pooled buffer until any consumer GPU
                         # work queued on the current stream has finished.
                         self._stream.wait_stream(current_stream)
-                    tensor = self._bridge.update(self._stream)
+                    tensor = bridge.update(self._stream)
                     if tensor is not None:
                         # Make the current stream wait without blocking the CPU,
                         # so consumer ops (including .cpu()) see a completed copy.
                         current_stream.wait_stream(self._stream)
                         # Slice the tensor to original size to remove alignment padding
                         sliced_tensor = tensor[:oh, :ow]
-                        frame = Frame(sliced_tensor, ow, oh)
+                        frame = Frame(
+                            sliced_tensor, ow, oh,
+                            int(getattr(gpu_frame, 'configuration_iteration', 0)),
+                        )
                         self.frame_handler(frame, self._control)
                 else:
                     # If no frame arrived, check if the capture thread is still alive
                     if not self._inner.is_alive():
                         err = self._inner.get_last_error()
                         if err:
+                            self._d2s_apply_global_window_exclusion()
                             raise RuntimeError(err)
                         break
         finally:
@@ -328,3 +413,13 @@ class WindowsCapture:
         """Waits for the background thread to finish."""
         if self._loop_thread:
             self._loop_thread.join()
+
+# D2S: global capture fallback.
+def _d2s_set_window_capture_affinity(hwnd, affinity):
+    try:
+        setter = ctypes.windll.user32.SetWindowDisplayAffinity
+        setter.argtypes = [ctypes.c_void_p, ctypes.c_uint]
+        setter.restype = ctypes.c_int
+        return bool(setter(ctypes.c_void_p(int(hwnd)), int(affinity)))
+    except Exception:
+        return False
