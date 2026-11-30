@@ -135,7 +135,8 @@ struct FrameSlot {
 
 struct InnerHandler {
     shared_slot: Arc<FrameSlot>,
-    shared_texture: Option<ID3D11Texture2D>,
+    shared_textures: [Option<ID3D11Texture2D>; 2],
+    write_idx: usize,
     current_aligned_width: u32,
     current_aligned_height: u32,
     thread_id: u32,
@@ -151,7 +152,8 @@ impl GraphicsCaptureApiHandler for InnerHandler {
             shared_slot: ctx.flags.0,
             thread_id: ctx.flags.1,
             track_configuration_iteration: ctx.flags.2,
-            shared_texture: None,
+            shared_textures: [None, None],
+            write_idx: 0,
             current_aligned_width: 0,
             current_aligned_height: 0,
         })
@@ -178,7 +180,7 @@ impl GraphicsCaptureApiHandler for InnerHandler {
         let aligned_width = (width + 63) & !63;
         let aligned_height = (height + 31) & !31;
 
-        let recreate = self.shared_texture.is_none()
+        let recreate = self.shared_textures[0].is_none()
             || self.current_aligned_width != aligned_width
             || self.current_aligned_height != aligned_height;
 
@@ -198,14 +200,17 @@ impl GraphicsCaptureApiHandler for InnerHandler {
                 CPUAccessFlags: 0,
                 MiscFlags: D3D11_RESOURCE_MISC_SHARED.0 as u32,
             };
-            let mut tex = None;
-            unsafe { device.CreateTexture2D(&desc, None, Some(&mut tex))? };
-            self.shared_texture = Some(tex.unwrap());
+            for slot in &mut self.shared_textures {
+                let mut tex = None;
+                unsafe { device.CreateTexture2D(&desc, None, Some(&mut tex))? };
+                *slot = Some(tex.unwrap());
+            }
             self.current_aligned_width = aligned_width;
             self.current_aligned_height = aligned_height;
+            self.write_idx = 0;
         }
 
-        if let Some(ref tex) = self.shared_texture {
+        if let Some(ref tex) = self.shared_textures[self.write_idx] {
             unsafe {
                 context.CopySubresourceRegion(tex, 0, 0, 0, 0, frame.as_raw_texture(), 0, None);
                 // Flush is a non-blocking submit: it pushes the copy into the GPU
@@ -227,6 +232,11 @@ impl GraphicsCaptureApiHandler for InnerHandler {
             data.0 = Some(gpu_frame);
             data.1 += 1;
             self.shared_slot.condvar.notify_one();
+
+            // Flip only after publishing. The next WGC frame can then
+            // target the other shared texture while CUDA maps the current
+            // one, avoiding a producer/consumer interop stall.
+            self.write_idx = 1 - self.write_idx;
         }
         Ok(())
     }
