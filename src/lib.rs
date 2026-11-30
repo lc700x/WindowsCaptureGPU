@@ -1,9 +1,9 @@
 use parking_lot::{Condvar, Mutex};
 use pyo3::prelude::*;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::HMODULE;
 use windows::Win32::Foundation::{LPARAM, LUID, WPARAM};
@@ -11,9 +11,9 @@ use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LE
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_BIND_SHADER_RESOURCE, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_FENCE_FLAG_SHARED,
     D3D11_QUERY_DESC, D3D11_QUERY_EVENT, D3D11_RESOURCE_MISC_SHARED, D3D11_SDK_VERSION,
-    D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11CreateDevice, ID3D11Asynchronous,
-    ID3D11Device, ID3D11Device5, ID3D11DeviceContext, ID3D11DeviceContext4, ID3D11Fence,
-    ID3D11Query, ID3D11Texture2D,
+    D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11CreateDevice, ID3D11Asynchronous, ID3D11Device,
+    ID3D11Device5, ID3D11DeviceContext, ID3D11DeviceContext4, ID3D11Fence, ID3D11Query,
+    ID3D11Texture2D,
 };
 use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1};
 use windows::Win32::System::Threading::GetCurrentThreadId;
@@ -35,6 +35,9 @@ use windows_capture::settings::{
     GraphicsCaptureItemType, MinimumUpdateIntervalSettings, SecondaryWindowSettings,
 };
 use windows_capture::window::Window;
+
+#[path = "../wgc_exclusion_control.rs"]
+mod wgc_exclusion_control;
 
 #[derive(thiserror::Error, Debug)]
 pub enum WcCudaError {
@@ -126,6 +129,8 @@ pub struct WcGpuFrame {
     /// 0 when GPU-fence mode is disabled.
     #[pyo3(get)]
     pub fence_handle: usize,
+    #[pyo3(get)]
+    pub configuration_iteration: u64,
 }
 
 #[pymethods]
@@ -139,8 +144,8 @@ impl WcGpuFrame {
     /// Returns 0 if the texture does not have the SHARED misc flag.
     #[getter]
     fn shared_handle(&self) -> usize {
-        use windows::core::Interface;
         use windows::Win32::Graphics::Dxgi::IDXGIResource;
+        use windows::core::Interface;
         unsafe {
             let dxgi_res: IDXGIResource = match self.texture.cast() {
                 Ok(r) => r,
@@ -173,14 +178,18 @@ struct InnerHandler {
     fence: Option<ID3D11Fence>,
     fence_shared_handle: usize,
     fence_value: u64,
+    track_configuration_iteration: bool,
 }
 
 impl GraphicsCaptureApiHandler for InnerHandler {
-    type Flags = (Arc<FrameSlot>, u32, bool);
+    type Flags = (Arc<FrameSlot>, u32, bool, bool);
     type Error = WcCudaError;
 
     fn new(ctx: Context<Self::Flags>) -> Result<Self, Self::Error> {
-        let query_desc = D3D11_QUERY_DESC { Query: D3D11_QUERY_EVENT, MiscFlags: 0 };
+        let query_desc = D3D11_QUERY_DESC {
+            Query: D3D11_QUERY_EVENT,
+            MiscFlags: 0,
+        };
         let mut query: Option<ID3D11Query> = None;
         unsafe { ctx.device.CreateQuery(&query_desc, Some(&mut query))? };
 
@@ -211,6 +220,7 @@ impl GraphicsCaptureApiHandler for InnerHandler {
             fence,
             fence_shared_handle,
             fence_value: 0,
+            track_configuration_iteration: ctx.flags.3,
         })
     }
 
@@ -224,6 +234,13 @@ impl GraphicsCaptureApiHandler for InnerHandler {
         let width = frame.width();
         let height = frame.height();
         let format = frame.desc().Format;
+        let configuration_iteration = if self.track_configuration_iteration {
+            frame
+                .configuration_iteration()
+                .map_err(|error| WcCudaError::Capture(error.to_string()))?
+        } else {
+            0
+        };
 
         let aligned_width = (width + 63) & !63;
         let aligned_height = (height + 31) & !31;
@@ -329,6 +346,7 @@ impl GraphicsCaptureApiHandler for InnerHandler {
                 buf_idx,
                 fence_value,
                 fence_handle,
+                configuration_iteration,
             };
 
             let mut data = self.shared_slot.data.lock();
@@ -358,23 +376,29 @@ pub struct WcCapture {
     window_hwnd: Option<isize>,
     window_title: Option<String>,
     use_gpu_fence: bool,
+    cursor_capture: bool,
+    initial_excluded_window_handles: Option<Vec<u64>>,
     shared_slot: Arc<FrameSlot>,
     thread_handle: Mutex<Option<thread::JoinHandle<()>>>,
     thread_id: Arc<Mutex<Option<u32>>>,
     should_stop: Arc<AtomicBool>,
     last_error: Arc<Mutex<Option<String>>>,
+    window_exclusion_control: wgc_exclusion_control::Control,
+    required_configuration_iteration: Arc<AtomicU64>,
 }
 
 #[pymethods]
 impl WcCapture {
     #[new]
-    #[pyo3(signature = (luid=None, monitor_index=None, window_hwnd=None, window_title=None, use_gpu_fence=true))]
+    #[pyo3(signature = (luid=None, monitor_index=None, window_hwnd=None, window_title=None, use_gpu_fence=true, cursor_capture=true, excluded_window_handles=None))]
     fn new(
         luid: Option<(u32, i32)>,
         monitor_index: Option<usize>,
         window_hwnd: Option<isize>,
         window_title: Option<String>,
         use_gpu_fence: bool,
+        cursor_capture: bool,
+        excluded_window_handles: Option<Vec<u64>>,
     ) -> Self {
         Self {
             luid,
@@ -382,6 +406,8 @@ impl WcCapture {
             window_hwnd,
             window_title,
             use_gpu_fence,
+            cursor_capture,
+            initial_excluded_window_handles: excluded_window_handles,
             shared_slot: Arc::new(FrameSlot {
                 data: Mutex::new((None, 0)),
                 condvar: Condvar::new(),
@@ -390,6 +416,8 @@ impl WcCapture {
             thread_id: Arc::new(Mutex::new(Option::None)),
             should_stop: Arc::new(AtomicBool::new(false)),
             last_error: Arc::new(Mutex::new(None)),
+            window_exclusion_control: wgc_exclusion_control::new_control(),
+            required_configuration_iteration: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -409,12 +437,17 @@ impl WcCapture {
         let window_hwnd = self.window_hwnd;
         let window_title = self.window_title.clone();
         let use_gpu_fence = self.use_gpu_fence;
+        let excluded_window_handles = self.initial_excluded_window_handles.clone();
+                let cursor_capture = self.cursor_capture;
+        let window_exclusion_control = self.window_exclusion_control.clone();
         let thread_id_ptr = self.thread_id.clone();
         let should_stop = self.should_stop.clone();
         let last_error = self.last_error.clone();
         let shared_slot = self.shared_slot.clone();
+        let required_configuration_iteration = self.required_configuration_iteration.clone();
 
         should_stop.store(false, Ordering::SeqCst);
+        required_configuration_iteration.store(0, Ordering::Release);
         *last_error.lock() = None;
 
         let handle = thread::spawn(move || {
@@ -456,7 +489,12 @@ impl WcCapture {
                 }
 
                 let ctx = Context {
-                    flags: (shared_slot, tid, use_gpu_fence),
+                    flags: (
+                        shared_slot,
+                        tid,
+                        use_gpu_fence,
+                        excluded_window_handles.is_some(),
+                    ),
                     device: d3d_device.clone(),
                     device_context: d3d_device_context.clone(),
                 };
@@ -469,7 +507,11 @@ impl WcCapture {
                     d3d_device_context,
                     item_type,
                     callback_arc,
-                    CursorCaptureSettings::Default,
+                    if cursor_capture {
+                        CursorCaptureSettings::WithCursor
+                    } else {
+                        CursorCaptureSettings::WithoutCursor
+                    },
                     DrawBorderSettings::Default,
                     SecondaryWindowSettings::Default,
                     MinimumUpdateIntervalSettings::Default,
@@ -480,6 +522,22 @@ impl WcCapture {
                 )
                 .map_err(|e| WcCudaError::Capture(e.to_string()))?;
 
+                if let Some(hwnds) = excluded_window_handles.as_deref() {
+                    let configuration_iteration =
+                        capture.set_window_exclusion_list(hwnds).map_err(|error| {
+                            WcCudaError::Capture(format!(
+                                "WGC window exclusion is unavailable: {error}"
+                            ))
+                        })?;
+                    if configuration_iteration == 0 {
+                        return Err(WcCudaError::Capture(
+                            "WGC window exclusion returned configuration iteration 0".to_owned(),
+                        ));
+                    }
+                    required_configuration_iteration
+                        .store(configuration_iteration, Ordering::Release);
+                }
+
                 capture
                     .start_capture()
                     .map_err(|e| WcCudaError::Capture(e.to_string()))?;
@@ -487,16 +545,31 @@ impl WcCapture {
                 let mut message = MSG::default();
                 unsafe {
                     while GetMessageW(&mut message, None, 0, 0).as_bool() {
+                        if message.message == wgc_exclusion_control::SET_WINDOW_EXCLUSIONS_MESSAGE {
+                            wgc_exclusion_control::process_pending(
+                                &capture,
+                                &window_exclusion_control,
+                            );
+                            continue;
+                        }
                         let _ = TranslateMessage(&message);
                         DispatchMessageW(&message);
                     }
                 }
+                wgc_exclusion_control::fail_pending(
+                    &window_exclusion_control,
+                    "WGC capture session stopped",
+                );
                 Ok(())
             })();
-            
+
             if let Err(e) = res {
                 *last_error.lock() = Some(e.to_string());
             }
+            wgc_exclusion_control::fail_pending(
+                &window_exclusion_control,
+                "WGC capture session stopped",
+            );
             *thread_id_ptr.lock() = None;
         });
         *handle_lock = Some(handle);
@@ -531,20 +604,57 @@ impl WcCapture {
         self.last_error.lock().clone()
     }
 
+    #[getter]
+    fn required_configuration_iteration(&self) -> u64 {
+        self.required_configuration_iteration.load(Ordering::Acquire)
+    }
+
+    fn set_excluded_windows(&self, py: Python<'_>, hwnds: Vec<u64>) -> PyResult<u64> {
+        let thread_id = (*self.thread_id.lock()).ok_or_else(|| {
+            pyo3::exceptions::PyRuntimeError::new_err("Capture session is not running")
+        })?;
+        let iteration = wgc_exclusion_control::set_window_exclusions(
+            &self.window_exclusion_control,
+            thread_id,
+            py,
+            hwnds,
+        )?;
+        self.required_configuration_iteration
+            .store(iteration, Ordering::Release);
+        Ok(iteration)
+    }
+
     #[pyo3(signature = (last_id, timeout=None))]
-    fn get_frame(&self, py: Python, last_id: u64, timeout: Option<f32>) -> Option<(WcGpuFrame, u64)> {
+    fn get_frame(
+        &self,
+        py: Python,
+        last_id: u64,
+        timeout: Option<f32>,
+    ) -> Option<(WcGpuFrame, u64)> {
         let slot = self.shared_slot.clone();
+        let required_configuration_iteration = self.required_configuration_iteration.clone();
         py.allow_threads(move || {
             let mut data = slot.data.lock();
-            if data.1 <= last_id && timeout.is_some() {
-                let dur = Duration::from_secs_f32(timeout.unwrap());
-                let _ = slot.condvar.wait_for(&mut data, dur);
-            }
-            
-            if data.1 > last_id {
-                data.0.as_ref().map(|f| (f.clone(), data.1))
-            } else {
-                None
+            let deadline = timeout.map(|seconds| Instant::now() + Duration::from_secs_f32(seconds));
+            loop {
+                let required_iteration =
+                    required_configuration_iteration.load(Ordering::Acquire);
+                if data.1 > last_id {
+                    if let Some(frame) = data.0.as_ref() {
+                        if frame.configuration_iteration >= required_iteration {
+                            return Some((frame.clone(), data.1));
+                        }
+                    }
+                }
+
+                let Some(deadline) = deadline else {
+                    return None;
+                };
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return None;
+                }
+                let _ = slot.condvar.wait_for(&mut data, remaining);
             }
         })
     }

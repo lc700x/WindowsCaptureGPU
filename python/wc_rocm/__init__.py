@@ -278,16 +278,17 @@ _HIP_MEMCPY_D2D         = 3  # hipMemcpyDeviceToDevice
 # ---------------------------------------------------------------------------
 
 class _HipD3D11Bridge:
-    """
-    Imports a D3D11 shared texture into HIP once, then DMAs into a pair of
-    pre-allocated ROCm tensors (double-buffer) so update() never needs clone().
-    """
+    # D2S: GPU-resident frame pool with async backpressure.
+    """Import a shared D3D11 texture into a bounded GPU tensor pool."""
 
-    def __init__(self, shared_handle_int: int, width: int, height: int, device_id: int):
+    def __init__(self, shared_handle_int: int, width: int, height: int, device_id: int, output_buffer_count: int = 6):
         self.width   = width
         self.height  = height
         self._hip    = _get_hip()
         self._hip.hipSetDevice(device_id)
+        self._device_id = int(device_id)
+        self._output_buffer_count = max(2, min(12, int(output_buffer_count)))
+        self._writes = 0
 
         if not shared_handle_int:
             raise RuntimeError("shared_handle is NULL — texture lacks D3D11_RESOURCE_MISC_SHARED")
@@ -327,16 +328,22 @@ class _HipD3D11Bridge:
             self._hip.hipDestroyExternalMemory(self._ext_mem)
             raise RuntimeError(f"hipGetMipmappedArrayLevel failed: {err}")
 
-        # Double-buffer: two tensors ping-pong so update() never needs .clone()
+        # Preallocate the bounded GPU-resident pool once per D3D11 texture.
         self._tensors = [
-            torch.empty((height, width, 4), dtype=torch.uint8, device=f"cuda:{device_id}"),
-            torch.empty((height, width, 4), dtype=torch.uint8, device=f"cuda:{device_id}"),
+            torch.empty((height, width, 4), dtype=torch.uint8, device=f"cuda:{device_id}")
+            for _ in range(self._output_buffer_count)
         ]
         self._bufs = [ctypes.c_void_p(t.data_ptr()) for t in self._tensors]
         self._idx  = 0
 
     def update(self, stream, synchronize: bool = False) -> torch.Tensor:
         """Async DMA into the current buffer and optionally synchronize stream."""
+        if self._writes >= len(self._tensors):
+            # The slot is being reused. Wait on the consumer stream instead
+            # of stalling the capture thread; the wait is GPU-side only.
+            consumer_stream = torch.cuda.current_stream(self._device_id)
+            stream.wait_stream(consumer_stream)
+            self._writes = 0
         err = self._hip.hipMemcpy2DFromArrayAsync(
             self._bufs[self._idx], self.width * 4,
             self._level0, 0, 0, self.width * 4, self.height,
@@ -347,7 +354,8 @@ class _HipD3D11Bridge:
         if synchronize:
             stream.synchronize()
         tensor = self._tensors[self._idx]
-        self._idx ^= 1  # swap to the other buffer for next frame
+        self._idx = (self._idx + 1) % len(self._tensors)
+        self._writes += 1
         return tensor
 
     def __del__(self):
@@ -419,10 +427,11 @@ class _HipExternalSemaphore:
 # ---------------------------------------------------------------------------
 
 class Frame:
-    def __init__(self, tensor: torch.Tensor, width: int, height: int):
+    def __init__(self, tensor: torch.Tensor, width: int, height: int, configuration_iteration: int = 0):
         self.frame_buffer = tensor  # uint8 BGRA tensor on ROCm device
         self.width        = width
         self.height       = height
+        self.configuration_iteration = int(configuration_iteration)
 
 
 class InternalCaptureControl:
@@ -469,6 +478,8 @@ class WindowsCapture:
         device_id: int = 0,
         synchronize_copy: bool = False,
         use_gpu_fence: bool = True,
+        excluded_window_handles: Optional[list[int]] = None,
+        output_buffer_count: int = 6,
     ):
         self.device_id = device_id
         self.synchronize_copy = synchronize_copy
@@ -476,6 +487,14 @@ class WindowsCapture:
         self._monitor_index = monitor_index
         self._window_name = window_name
         self._window_hwnd = window_hwnd
+        self._cursor_capture = bool(cursor_capture)
+        self._native_window_exclusion_available = callable(getattr(_NativeWcCapture, 'set_excluded_windows', None))
+        self._excluded_window_handles = tuple(sorted({int(hwnd) for hwnd in (excluded_window_handles or ())}))
+        if any(hwnd <= 0 for hwnd in self._excluded_window_handles):
+            raise ValueError('Window handles must be positive')
+        self._window_exclusion_requested = excluded_window_handles is not None
+        self._required_configuration_iteration = 0
+        self._output_buffer_count = max(2, min(12, int(output_buffer_count)))
         try:
             luid = get_luid(device_id)
         except Exception:
@@ -492,13 +511,52 @@ class WindowsCapture:
         self._control       = InternalCaptureControl(self)
         self._last_id       = 0
         self._stream        = None
+        self._minimum_update_interval_s = max(0.0, float(minimum_update_interval or 0) / 1000.0)
         self._semaphore     = None
+
+    @property
+    def window_exclusion_available(self) -> bool:
+        return self._native_window_exclusion_available
+
+    @property
+    def window_exclusion_configuration_iteration(self) -> int:
+        native_iteration = int(getattr(self._inner, 'required_configuration_iteration', 0) or 0)
+        if native_iteration > self._required_configuration_iteration:
+            self._required_configuration_iteration = native_iteration
+        return self._required_configuration_iteration
+
+    def set_excluded_windows(self, window_handles) -> int:
+        if not self._native_window_exclusion_available:
+            raise RuntimeError('Native WGC window exclusion is unavailable')
+        handles = tuple(sorted({int(hwnd) for hwnd in window_handles}))
+        if any(hwnd <= 0 for hwnd in handles):
+            raise ValueError('Window handles must be positive')
+        iteration = int(self._inner.set_excluded_windows(list(handles)))
+        self._excluded_window_handles = handles
+        self._window_exclusion_requested = True
+        self._required_configuration_iteration = iteration
+        return iteration
+
+    def _d2s_apply_global_window_exclusion(self):
+        if not self._window_exclusion_requested:
+            return
+        failed = [hwnd for hwnd in self._excluded_window_handles
+                  if not _d2s_set_window_capture_affinity(hwnd, 0x11)]
+        print('[wc-rocm] Falling back to global capture exclusion; remote SBS will be hidden', flush=True)
+        if failed:
+            print(f'[wc-rocm] Could not exclude HWNDs {failed} from capture', flush=True)
 
     def _make_inner(self, use_gpu_fence: bool):
         return _NativeWcCapture(
             luid=self._luid, monitor_index=self._monitor_index,
             window_hwnd=self._window_hwnd, window_title=self._window_name,
             use_gpu_fence=use_gpu_fence,
+            cursor_capture=self._cursor_capture,
+            excluded_window_handles=(
+                list(self._excluded_window_handles)
+                if self._window_exclusion_requested and self._native_window_exclusion_available
+                else None
+            ),
         )
 
     def event(self, handler):
@@ -513,7 +571,7 @@ class WindowsCapture:
         if not self.frame_handler:
             raise RuntimeError("on_frame_arrived handler not set")
 
-        self._stream   = torch.cuda.current_stream(self.device_id)
+        self._stream = torch.cuda.current_stream(self.device_id)
         try:
             self._capture_loop()
         except _GpuFenceUnsupported:
@@ -523,6 +581,9 @@ class WindowsCapture:
             if not self.use_gpu_fence:
                 raise
             self.use_gpu_fence = False
+            self.synchronize_copy = True
+            # Without a shared fence, keep the legacy fallback safe; this
+            # path is rare and must not expose an in-flight shared texture.
             self._semaphore = None
             self._inner = self._make_inner(False)
             self._capture_loop()
@@ -531,7 +592,13 @@ class WindowsCapture:
                 self.closed_handler()
 
     def _capture_loop(self):
-        self._inner.start()
+        if self._window_exclusion_requested and not self._native_window_exclusion_available:
+            self._d2s_apply_global_window_exclusion()
+        try:
+            self._inner.start()
+        except Exception:
+            self._d2s_apply_global_window_exclusion()
+            raise
         self._running  = True
         self._last_id  = 0
         self._bridges  = [None, None]
@@ -542,16 +609,27 @@ class WindowsCapture:
         while not self._inner.is_alive() and time.time() - t0 < 1.0:
             err = self._inner.get_last_error()
             if err:
+                self._d2s_apply_global_window_exclusion()
                 raise RuntimeError(err)
             time.sleep(0.01)
 
         try:
+            next_transfer_time = 0.0
             while self._running:
+                # Pace before fetching and importing the next D3D11 frame.
+                if self._minimum_update_interval_s > 0.0:
+                    delay = next_transfer_time - time.perf_counter()
+                    if delay > 0.0:
+                        time.sleep(delay)
+                    if not self._running:
+                        break
+                    next_transfer_time = time.perf_counter() + self._minimum_update_interval_s
                 res = self._inner.get_frame(self._last_id, timeout=0.1)
                 if not res:
                     if not self._inner.is_alive():
                         err = self._inner.get_last_error()
                         if err:
+                            self._d2s_apply_global_window_exclusion()
                             raise RuntimeError(err)
                         break
                     continue
@@ -561,6 +639,19 @@ class WindowsCapture:
                 w, h    = gpu_frame.width,         gpu_frame.height
                 ow, oh  = gpu_frame.original_width, gpu_frame.original_height
                 buf_idx = gpu_frame.buf_idx  # 0 or 1, set by Rust ping-pong
+                native_value = getattr(self._inner, 'required_configuration_iteration', 0)
+                native_iteration = int(native_value() if callable(native_value) else native_value) or 0
+                if native_iteration > self._required_configuration_iteration:
+                    self._required_configuration_iteration = native_iteration
+                if int(getattr(gpu_frame, 'configuration_iteration', 0)) < self._required_configuration_iteration:
+                    continue
+                native_iteration = int(getattr(self._inner, 'required_configuration_iteration', 0) or 0)
+                if native_iteration > self._required_configuration_iteration:
+                    self._required_configuration_iteration = native_iteration
+                if int(getattr(gpu_frame, 'configuration_iteration', 0)) < self._required_configuration_iteration:
+                    continue
+                if int(getattr(gpu_frame, 'configuration_iteration', 0)) < self._required_configuration_iteration:
+                    continue
 
                 # Drop both bridges on resolution change; Rust recreated both textures
                 # with new KMT handles so the old imported handles are stale.
@@ -570,7 +661,8 @@ class WindowsCapture:
 
                 if self._bridges[buf_idx] is None:
                     self._bridges[buf_idx] = _HipD3D11Bridge(
-                        gpu_frame.shared_handle, w, h, self.device_id
+                        gpu_frame.shared_handle, w, h, self.device_id,
+                        output_buffer_count=self._output_buffer_count,
                     )
 
                 # GPU-to-GPU fence: enqueue a stream wait for the D3D11 copy to
@@ -585,7 +677,10 @@ class WindowsCapture:
                 tensor = self._bridges[buf_idx].update(
                     self._stream, synchronize=self.synchronize_copy
                 )
-                self.frame_handler(Frame(tensor[:oh, :ow], ow, oh), self._control)
+                self.frame_handler(Frame(
+                    tensor[:oh, :ow], ow, oh,
+                    int(getattr(gpu_frame, 'configuration_iteration', 0)),
+                ), self._control)
 
         finally:
             self.stop()
@@ -604,3 +699,40 @@ class WindowsCapture:
         """Wait for the background thread to finish."""
         if self._loop_thread:
             self._loop_thread.join()
+
+
+# D2S: use HIP's per-device graphics LUID (works with multiple AMD GPUs).
+def _d2s_get_luid(device_id: int = 0):
+    try:
+        luid = ctypes.create_string_buffer(8)
+        node_mask = ctypes.c_uint()
+        hip = _get_hip()
+        get_device_luid = hip.hipDeviceGetLuid
+        get_device_luid.argtypes = [
+            ctypes.POINTER(ctypes.c_char), ctypes.POINTER(ctypes.c_uint), ctypes.c_int,
+        ]
+        get_device_luid.restype = ctypes.c_int
+        if get_device_luid(luid, ctypes.byref(node_mask), int(device_id)) != 0:
+            return (0, 0)
+        packed = int.from_bytes(luid.raw, "little")
+        low = packed & 0xFFFFFFFF
+        high = ctypes.c_int32(packed >> 32).value
+        return (low, high)
+    except Exception:
+        return (0, 0)
+
+
+get_luid = _d2s_get_luid
+
+
+# D2S: global capture fallback.
+
+
+def _d2s_set_window_capture_affinity(hwnd, affinity):
+    try:
+        setter = ctypes.windll.user32.SetWindowDisplayAffinity
+        setter.argtypes = [ctypes.c_void_p, ctypes.c_uint]
+        setter.restype = ctypes.c_int
+        return bool(setter(ctypes.c_void_p(int(hwnd)), int(affinity)))
+    except Exception:
+        return False
