@@ -228,6 +228,7 @@ class WindowsCapture:
             luid = None
 
         self.device_id = device_id
+        self._minimum_update_interval_ms = max(0, int(minimum_update_interval or 0))
         self._native_window_exclusion_available = callable(getattr(_NativeWcCapture, 'set_excluded_windows', None))
         self._excluded_window_handles = tuple(sorted({int(hwnd) for hwnd in (excluded_window_handles or ())}))
         if any(hwnd <= 0 for hwnd in self._excluded_window_handles):
@@ -237,6 +238,7 @@ class WindowsCapture:
         self._inner = _NativeWcCapture(
             luid=luid, monitor_index=monitor_index, window_hwnd=window_hwnd, window_title=window_name,
             cursor_capture=bool(cursor_capture),
+            minimum_update_interval_ms=self._minimum_update_interval_ms,
             excluded_window_handles=(
                 list(self._excluded_window_handles) if self._window_exclusion_requested and self._native_window_exclusion_available else None
             ),
@@ -252,7 +254,7 @@ class WindowsCapture:
         self._control = InternalCaptureControl(self)
         self._last_id = 0
         self._stream = None
-        self._minimum_update_interval_s = max(0.0, float(minimum_update_interval or 0) / 1000.0)
+        self._minimum_update_interval_s = self._minimum_update_interval_ms / 1000.0
 
     @property
     def window_exclusion_available(self) -> bool:
