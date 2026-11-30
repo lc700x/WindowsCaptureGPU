@@ -8,6 +8,16 @@ build = "build.rs"
 name = "_wc_rocm"
 crate-type = ["cdylib"]
 
+# Release profile tuned for the capture hot path. Match the CUDA wrapper so
+# cross-crate inlining and dead-code stripping are applied to the frame-copy
+# and slot-handoff code as well.
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+strip = true
+
+
 [dependencies]
 windows-capture = { version = "2.0.0", path = "windows_capture_exclusion" }
 pyo3 = { version = "0.23.4", features = ["extension-module", "abi3-py310"] }
