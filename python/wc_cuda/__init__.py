@@ -5,6 +5,7 @@ import threading
 import time
 from typing import Optional
 from ._wc_cuda import WcCapture as _NativeWcCapture
+from .cross import CrossBridge as _CrossBridge
 
 __all__ = ["WindowsCapture", "Frame", "InternalCaptureControl", "get_luid", "list_windows"]
 
@@ -247,6 +248,7 @@ class WindowsCapture:
         self.closed_handler = None
         self._bridge = None
         self._bridges = {}
+        self._cross = None
         self._reuse_output_buffer = bool(reuse_output_buffer)
         self._output_buffer_count = max(2, int(output_buffer_count))
         self._running = False
@@ -355,19 +357,31 @@ class WindowsCapture:
                         continue
                     if int(getattr(gpu_frame, 'configuration_iteration', 0)) < self._required_configuration_iteration:
                         continue
-                    texture_ptr = int(gpu_frame.texture_ptr)
-                    bridge_key = (w, h, texture_ptr)
-                    bridge = self._bridges.get(bridge_key)
-                    if bridge is None:
-                        bridge = _DX11ToPyTorchBridge(
-                            gpu_frame.texture_ptr,
-                            w,
-                            h,
-                            self.device_id,
-                            reuse_output_buffer=self._reuse_output_buffer,
-                            output_buffer_count=self._output_buffer_count,
-                        )
-                        self._bridges[bridge_key] = bridge
+                    if getattr(gpu_frame, 'cross_slot', -1) >= 0:
+                        # Captured on the monitor's card; see src/cross.rs.
+                        if self._cross is None:
+                            self._cross = _CrossBridge(
+                                self._inner, _get_cudart(), self.device_id,
+                                reuse_output_buffer=self._reuse_output_buffer,
+                                output_buffer_count=self._output_buffer_count,
+                            )
+                        bridge = self._cross.select(gpu_frame)
+                        if bridge is None:
+                            continue
+                    else:
+                        texture_ptr = int(gpu_frame.texture_ptr)
+                        bridge_key = (w, h, texture_ptr)
+                        bridge = self._bridges.get(bridge_key)
+                        if bridge is None:
+                            bridge = _DX11ToPyTorchBridge(
+                                gpu_frame.texture_ptr,
+                                w,
+                                h,
+                                self.device_id,
+                                reuse_output_buffer=self._reuse_output_buffer,
+                                output_buffer_count=self._output_buffer_count,
+                            )
+                            self._bridges[bridge_key] = bridge
                     self._bridge = bridge
 
                     # Queue the copy on the dedicated stream.
@@ -397,6 +411,9 @@ class WindowsCapture:
                             raise RuntimeError(err)
                         break
         finally:
+            if self._cross is not None:
+                self._cross.close()
+                self._cross = None
             self.stop()
             if self.closed_handler:
                 self.closed_handler()
